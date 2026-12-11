@@ -11,6 +11,28 @@ MLDSA_KEY_TYPES = {
 }
 
 
+def get_mldsa_module(alg=""):
+    """Require PyCA's optional ML-DSA module before an explicit ML-DSA operation."""
+    try:
+        from cryptography.hazmat.primitives.asymmetric import mldsa
+    except ImportError as exc:
+        raise UnsupportedAlgorithm(f"{alg or 'ML-DSA'} requires PyCA ML-DSA support") from exc
+    return mldsa
+
+
+def get_mldsa_key_types(alg):
+    """Resolve the native private and public key classes for an AKP algorithm."""
+    if not isinstance(alg, str) or alg not in MLDSA_KEY_TYPES:
+        raise UnsupportedAlgorithm(f"Unsupported ML-DSA algorithm: {alg!r}")
+
+    private_name, public_name = MLDSA_KEY_TYPES[alg]
+    mldsa = get_mldsa_module(alg)
+    try:
+        return getattr(mldsa, private_name), getattr(mldsa, public_name)
+    except AttributeError as exc:
+        raise UnsupportedAlgorithm(f"{alg} requires PyCA ML-DSA support") from exc
+
+
 class MLDSASigner(Signer):
     """Pure ML-DSA with the empty context required by RFC 9964 section 5."""
 
@@ -19,11 +41,7 @@ class MLDSASigner(Signer):
         self.private_type, self.public_type = MLDSA_KEY_TYPES[algorithm]
 
     def _check_key(self, key, type_name):
-        try:
-            from cryptography.hazmat.primitives.asymmetric import mldsa
-        except ImportError as exc:
-            raise UnsupportedAlgorithm(f"{self.algorithm} requires PyCA ML-DSA support") from exc
-
+        mldsa = get_mldsa_module(self.algorithm)
         if not isinstance(key, getattr(mldsa, type_name)):
             raise TypeError(f"{self.algorithm} requires {type_name}")
 

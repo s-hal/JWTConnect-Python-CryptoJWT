@@ -7,6 +7,7 @@ from cryptography.hazmat.primitives.asymmetric.rsa import rsa_crt_dmp1, rsa_crt_
 
 from ..exception import MissingValue, UnknownKeyType, UnsupportedAlgorithm, WrongKeyType
 from ..utils import base64url_to_long
+from .akp import AKPKey
 from .ec import NIST2SEC, ECKey
 from .hmac import SYMKey
 from .okp import OKPKey
@@ -147,6 +148,14 @@ def key_from_jwk_dict(jwk_dict, private=None):
         if _jwk_dict["kty"] != "RSA":
             raise WrongKeyType('"{}" should have been "RSA"'.format(_jwk_dict["kty"]))
         return RSAKey(**_jwk_dict)
+    elif _jwk_dict["kty"] == "AKP":
+        required = set(AKPKey.required)
+        if private:
+            required.add("priv")
+        ensure_params("AKP", _jwk_dict.keys(), required)
+        if private is not None and not private:
+            _jwk_dict.pop("priv", None)
+        return AKPKey.from_jwk(_jwk_dict)
     elif _jwk_dict["kty"] == "OKP":
         ensure_okp_params(_jwk_dict, private)
 

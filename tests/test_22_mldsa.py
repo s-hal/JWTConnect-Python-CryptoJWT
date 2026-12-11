@@ -1,17 +1,35 @@
 import json
 import os
 import sys
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import Mock
 
 import pytest
+from cryptography import x509
 from cryptography.exceptions import UnsupportedAlgorithm as UnsupportedBackend
-from cryptography.hazmat.primitives import asymmetric
+from cryptography.hazmat.primitives import asymmetric, hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import ec
 
 from cryptojwt import JWS
-from cryptojwt.exception import BadSignature, UnsupportedAlgorithm
+from cryptojwt.exception import (
+    BadSignature,
+    DeSerializationNotPossible,
+    MissingValue,
+    UnsupportedAlgorithm,
+    WrongKeyType,
+)
+from cryptojwt.jwk.akp import (
+    AKPKey,
+    import_akp_key,
+    import_akp_key_from_cert_file,
+    import_private_akp_key_from_file,
+    import_public_akp_key_from_file,
+)
 from cryptojwt.jwk.asym import AsymmetricKey
+from cryptojwt.jwk.jwk import key_from_jwk_dict
 from cryptojwt.jws.exception import NoSuitableSigningKeys
+from cryptojwt.key_bundle import key_gen
 from cryptojwt.utils import b64d, b64e
 
 try:
@@ -200,6 +218,10 @@ def test_explicit_mldsa_request_without_module(monkeypatch):
     key = provision(alg, vector["jwk"]["kid"], pub_key=object())
     with pytest.raises(UnsupportedAlgorithm):
         JWS(alg=alg).verify_compact(vector["jws"], [key])
+    with pytest.raises(UnsupportedAlgorithm):
+        key_gen("AKP", alg=alg)
+    with pytest.raises(UnsupportedAlgorithm):
+        key_from_jwk_dict(vector["jwk"])
 
 
 def test_backend_operation_unavailable():
@@ -217,3 +239,342 @@ def test_backend_operation_unavailable():
     with pytest.raises(UnsupportedBackend) as error:
         JWS(alg=alg).verify_compact(vector["jws"], [key])
     assert error.value is public.verify.side_effect
+
+
+def generate_akp(alg, **kwargs):
+    key_class(alg, "Private")
+    try:
+        return key_gen("AKP", alg=alg, **kwargs)
+    except UnsupportedBackend as exc:
+        backend_unavailable(alg, exc)
+
+
+@pytest.mark.parametrize(
+    "alg,public_size", [("ML-DSA-44", 1312), ("ML-DSA-65", 1952), ("ML-DSA-87", 2592)]
+)
+def test_generate_akp_and_verify_with_public_jwk(alg, public_size):
+    key = generate_akp(alg, use="sig", kid=KID)
+    assert isinstance(key.private_key(), key_class(alg, "Private"))
+    assert isinstance(key.public_key(), key_class(alg, "Public"))
+    raw_public = key.public_key().public_bytes_raw()
+    assert len(raw_public) == public_size
+    expected = {
+        "kty": "AKP",
+        "alg": alg,
+        "kid": KID,
+        "use": "sig",
+        "pub": b64e(raw_public).decode(),
+    }
+    assert key.serialize() == expected
+    assert key.serialize(private=False) == expected
+
+    public = key_from_jwk_dict(key.serialize())
+    assert not public.has_private_key()
+    assert public.serialize(private=True) == expected
+    token = JWS(PAYLOAD, alg=alg, kid=KID).sign_compact([key])
+    assert JWS(alg=alg).verify_compact(token, [public]) == PAYLOAD
+
+
+def test_generated_akp_thumbprint_kid_and_key_ops():
+    alg = "ML-DSA-65"
+    first = generate_akp(alg, key_ops=["sign", "verify"])
+    second = generate_akp(alg, kid="")
+    assert first.serialize()["pub"] != second.serialize()["pub"]
+    for key in (first, second):
+        assert key.kid.encode("ascii") == key.thumbprint("SHA-256")
+    public = key_from_jwk_dict(first.serialize())
+    assert public.serialize()["key_ops"] == ["sign", "verify"]
+    with pytest.raises(ValueError):
+        key_gen("AKP", alg=alg, use="sig", key_ops=["sign"])
+
+
+def test_akp_equality_includes_public_key():
+    alg = "ML-DSA-44"
+    first = generate_akp(alg, kid=KID).serialize()
+    second = generate_akp(alg, kid=KID).serialize()
+    public = key_from_jwk_dict(first)
+    assert public == key_from_jwk_dict(first)
+    assert public != key_from_jwk_dict(second)
+
+
+@pytest.mark.parametrize("alg", ALGORITHMS)
+def test_akp_load_native_and_replace_private_key(alg):
+    native = generate_key(alg)
+    public_key = native.public_key()
+    public_jwk = {"kty": "AKP", "alg": alg, "pub": b64e(public_key.public_bytes_raw()).decode()}
+    seed = b64e(native.private_bytes_raw()).decode()
+    public = AKPKey(**public_jwk)
+    private = AKPKey(**public_jwk, priv=seed)
+
+    loaded = AKPKey().load_key(native)
+    assert loaded.alg == alg
+    assert loaded == private
+    assert loaded != public
+    assert loaded.priv == seed
+    assert loaded.load_key(public_key) is loaded
+    assert loaded == public
+    assert loaded.priv == ""
+    assert loaded.private_key() is None
+    assert loaded.serialize(private=True) == public_jwk
+    with pytest.raises(TypeError, match="PrivateKey"):
+        JWS(PAYLOAD, alg=alg).sign_compact([loaded])
+
+
+@pytest.mark.parametrize("alg", ALGORITHMS)
+def test_akp_native_algorithm_binding(alg):
+    native = generate_key(alg)
+    public = native.public_key()
+    assert AKPKey().load_key(public).alg == alg
+    conflicting_alg = "ML-DSA-65" if alg == "ML-DSA-44" else "ML-DSA-44"
+    for key in (native, public):
+        with pytest.raises(WrongKeyType):
+            AKPKey(alg=conflicting_alg).load_key(key)
+
+
+def test_akp_preserves_public_metadata():
+    jwk = generate_akp("ML-DSA-44", key_ops=["verify"]).serialize()
+    jwk.update(
+        x5u="https://keys.example.org/chain.pem", x5c=["Y2VydA=="], x5t=b64e(bytes(20)).decode()
+    )
+    assert key_from_jwk_dict(jwk).serialize() == jwk
+
+
+@pytest.mark.parametrize("alg", ALGORITHMS)
+def test_import_rfc9964_public_jwk(alg):
+    vector = VECTORS[alg]
+    key_class(alg, "Public")
+    try:
+        key = key_from_jwk_dict(vector["jwk"])
+    except UnsupportedBackend as exc:
+        backend_unavailable(alg, exc)
+    assert key.serialize() == vector["jwk"]
+    assert JWS(alg=alg).verify_compact(vector["jws"], [key]) == (
+        "It’s a dangerous business, Frodo, going out your door."
+    )
+    expected = vector["jwk"]["kid"].encode("ascii")
+    assert key.thumbprint("SHA-256") == expected
+    renamed = key_from_jwk_dict({**vector["jwk"], "kid": "renamed"})
+    assert renamed.thumbprint("SHA-256") == expected
+
+
+@pytest.mark.parametrize("alg", ALGORITHMS)
+def test_import_private_akp(alg):
+    key = generate_akp(alg, kid=KID)
+    public = key_from_jwk_dict(key.serialize())
+    jwk = key.serialize(private=True)
+    seed = key.private_key().private_bytes_raw()
+    assert len(seed) == 32
+    assert jwk == {**key.serialize(), "priv": b64e(seed).decode()}
+    assert key_from_jwk_dict(jwk) == key
+    for mode in (None, True):
+        restored = key_from_jwk_dict(jwk, private=mode)
+        token = JWS(PAYLOAD, alg=alg).sign_compact([restored])
+        assert JWS(alg=alg).verify_compact(token, [public]) == PAYLOAD
+        assert restored.serialize(private=True) == jwk
+
+    original = jwk.copy()
+    for mode in (False, 0):
+        projected = key_from_jwk_dict(jwk, private=mode)
+        assert jwk == original
+        assert not projected.has_private_key()
+        assert projected.to_dict() == key.serialize()
+        with pytest.raises(TypeError, match="PrivateKey"):
+            JWS(PAYLOAD, alg=alg).sign_compact([projected])
+    public_only = key_from_jwk_dict({**jwk, "priv": "ignored"}, private=False)
+    assert public_only.to_dict() == key.serialize()
+
+
+def test_akp_round_trip_preserves_leading_zero_bytes():
+    alg = "ML-DSA-44"
+    # This fixed test seed derives a public key whose first byte is also zero.
+    seed = bytes(30) + b"\x01\x0a"
+    try:
+        native = key_class(alg, "Private").from_seed_bytes(seed)
+    except UnsupportedBackend as exc:
+        backend_unavailable(alg, exc)
+    public_bytes = native.public_key().public_bytes_raw()
+    assert public_bytes[0] == 0
+
+    public_jwk = {"alg": alg, "kty": "AKP", "pub": b64e(public_bytes).decode()}
+    private = key_from_jwk_dict({**public_jwk, "priv": b64e(seed).decode()})
+    public = key_from_jwk_dict(public_jwk)
+    assert b64d(private.serialize(private=True)["priv"].encode()) == seed
+    assert b64d(public.serialize()["pub"].encode()) == public_bytes
+    token = JWS(PAYLOAD, alg=alg).sign_compact([private])
+    assert JWS(alg=alg).verify_compact(token, [public]) == PAYLOAD
+
+
+def test_akp_requires_supported_signing_algorithm():
+    with pytest.raises(MissingValue):
+        key_gen("AKP")
+    with pytest.raises(UnsupportedAlgorithm):
+        key_gen("AKP", alg="ES256")
+    with pytest.raises(UnsupportedAlgorithm):
+        key_gen("AKP", alg="ML-DSA-44", use="enc")
+    jwk = VECTORS["ML-DSA-44"]["jwk"]
+    with pytest.raises(UnsupportedAlgorithm):
+        key_from_jwk_dict({**jwk, "alg": "ES256"})
+
+
+@pytest.mark.parametrize("member", ["alg", "pub", "priv"])
+def test_import_akp_requires_members(member):
+    jwk = VECTORS["ML-DSA-44"]["jwk"].copy()
+    jwk.pop(member, None)
+    with pytest.raises(MissingValue):
+        key_from_jwk_dict(jwk, private=True if member == "priv" else None)
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        pytest.param({"pub": "!!"}, id="public-alphabet"),
+        pytest.param({"pub": VECTORS["ML-DSA-44"]["jwk"]["pub"] + "="}, id="padding"),
+        pytest.param({"pub": VECTORS["ML-DSA-65"]["jwk"]["pub"]}, id="wrong-parameter-set"),
+        pytest.param({"priv": "!!"}, id="seed-alphabet"),
+        pytest.param({"priv": ""}, id="empty-seed"),
+        pytest.param({"priv": b64e(bytes(31)).decode()}, id="seed-length"),
+    ],
+)
+def test_import_akp_rejects_invalid_material(changes):
+    alg = "ML-DSA-44"
+    generate_key(alg)
+    with pytest.raises(DeSerializationNotPossible):
+        key_from_jwk_dict({**VECTORS[alg]["jwk"], **changes})
+
+
+def test_import_akp_rejects_mismatched_public_key():
+    jwk = generate_akp("ML-DSA-44").serialize(private=True)
+    public = bytearray(b64d(jwk["pub"].encode()))
+    public[0] ^= 1
+    with pytest.raises(DeSerializationNotPossible):
+        key_from_jwk_dict({**jwk, "pub": b64e(bytes(public)).decode()})
+
+
+def test_import_akp_rejects_nonzero_base64url_padding_bits():
+    alg = "ML-DSA-44"
+    generate_key(alg)
+    jwk = VECTORS[alg]["jwk"]
+    # The RFC public key ends in Q. R sets one unused bit in the last base64url digit.
+    alias = jwk["pub"][:-1] + "R"
+    assert alias != jwk["pub"]
+    assert b64d(alias.encode()) == b64d(jwk["pub"].encode())
+    with pytest.raises(DeSerializationNotPossible):
+        key_from_jwk_dict({**jwk, "pub": alias})
+
+
+def test_akp_backend_operation_unavailable(monkeypatch):
+    alg = "ML-DSA-44"
+    private = key_class(alg, "Private")
+    public = key_class(alg, "Public")
+    unavailable = UnsupportedBackend("ML-DSA unavailable")
+    jwk = VECTORS[alg]["jwk"]
+    monkeypatch.setattr(private, "generate", Mock(side_effect=unavailable))
+    with pytest.raises(UnsupportedBackend) as error:
+        key_gen("AKP", alg=alg)
+    assert error.value is unavailable
+    monkeypatch.setattr(private, "from_seed_bytes", Mock(side_effect=unavailable))
+    with pytest.raises(UnsupportedBackend) as error:
+        key_from_jwk_dict({**jwk, "priv": b64e(bytes(32)).decode()})
+    assert error.value is unavailable
+    monkeypatch.setattr(public, "from_public_bytes", Mock(side_effect=unavailable))
+    with pytest.raises(UnsupportedBackend) as error:
+        key_from_jwk_dict(jwk)
+    assert error.value is unavailable
+
+
+@pytest.mark.parametrize("alg", ALGORITHMS)
+@pytest.mark.parametrize("password", [None, b"test-password"], ids=["clear", "encrypted"])
+def test_import_akp_pkcs8(alg, password, tmp_path):
+    private = generate_key(alg)
+    encryption = (
+        serialization.BestAvailableEncryption(password)
+        if password
+        else serialization.NoEncryption()
+    )
+    path = tmp_path / "private.pem"
+    path.write_bytes(
+        private.private_bytes(
+            serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, encryption
+        )
+    )
+
+    loaded = AKPKey().load(path, password)
+    assert loaded.alg == alg
+    expected = private.private_bytes_raw()
+    assert loaded.private_key().private_bytes_raw() == expected
+    assert import_private_akp_key_from_file(path, password).private_bytes_raw() == expected
+
+
+@pytest.mark.parametrize("alg", ALGORITHMS)
+def test_import_akp_spki_and_certificate(alg, tmp_path):
+    public = generate_key(alg).public_key()
+    path = tmp_path / "public.pem"
+    path.write_bytes(
+        public.public_bytes(
+            serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo
+        )
+    )
+    expected = public.public_bytes_raw()
+    assert import_public_akp_key_from_file(path).public_bytes_raw() == expected
+
+    name = x509.Name([x509.NameAttribute(x509.NameOID.COMMON_NAME, "test")])
+    now = datetime.now(timezone.utc)
+    cert = (
+        x509.CertificateBuilder()
+        .subject_name(name)
+        .issuer_name(name)
+        .public_key(public)
+        .serial_number(1)
+        .not_valid_before(now)
+        .not_valid_after(now + timedelta(days=1))
+        .sign(ec.generate_private_key(ec.SECP256R1()), hashes.SHA256())
+    )
+    pem = cert.public_bytes(serialization.Encoding.PEM)
+    cert_path = tmp_path / "cert.pem"
+    cert_path.write_bytes(pem)
+    assert import_akp_key(pem.decode("ascii")).public_bytes_raw() == expected
+    assert import_akp_key_from_cert_file(cert_path).public_bytes_raw() == expected
+
+
+@pytest.mark.parametrize(
+    "loader,other_key",
+    [
+        (lambda path: AKPKey().load(path), "test_keys/ec-p256-private.pem"),
+        (import_private_akp_key_from_file, "test_keys/ec-p256-private.pem"),
+        (import_public_akp_key_from_file, "test_keys/ec-p256-public.pem"),
+        (import_akp_key_from_cert_file, "cert.pem"),
+        (lambda path: import_akp_key(path.read_text(encoding="ascii")), "cert.pem"),
+    ],
+    ids=["load", "private", "public", "cert-file", "cert-text"],
+)
+def test_akp_pem_rejects_wrong_key_types_and_malformed_input(loader, other_key, tmp_path):
+    key_class("ML-DSA-44", "Public")
+    with pytest.raises(WrongKeyType):
+        loader(Path(__file__).parent / other_key)
+    malformed = tmp_path / "malformed.pem"
+    malformed.write_text("invalid PEM", encoding="ascii")
+    with pytest.raises(ValueError):
+        loader(malformed)
+
+
+def test_akp_pem_import_without_module(monkeypatch, tmp_path):
+    # ML-DSA-44 PKCS#8 for an all-zero test seed, readable as a fixture even on legacy PyCA.
+    pem = """-----BEGIN PRIVATE KEY-----
+MDQCAQAwCwYJYIZIAWUDBAMRBCKAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+AAAAAAAA
+-----END PRIVATE KEY-----
+"""
+    path = tmp_path / "private.pem"
+    path.write_text(pem, encoding="ascii")
+    monkeypatch.delattr(asymmetric, "mldsa", raising=False)
+    monkeypatch.setitem(sys.modules, "cryptography.hazmat.primitives.asymmetric.mldsa", None)
+    for loader in (
+        AKPKey().load,
+        import_private_akp_key_from_file,
+        import_public_akp_key_from_file,
+        import_akp_key_from_cert_file,
+    ):
+        with pytest.raises(UnsupportedAlgorithm):
+            loader(path)
+    with pytest.raises(UnsupportedAlgorithm):
+        import_akp_key(pem)

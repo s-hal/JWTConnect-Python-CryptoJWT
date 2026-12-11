@@ -24,6 +24,7 @@ from .exception import (
     UnsupportedECurve,
     UpdateFailed,
 )
+from .jwk.akp import new_akp_key
 from .jwk.ec import ECKey, new_ec_key
 from .jwk.hmac import SYMKey
 from .jwk.jwk import dump_jwk, import_jwk
@@ -1301,11 +1302,12 @@ def key_gen(type, **kwargs):
     """
     Create a key and return it as a JWK.
 
-    :param type: Key type (RSA, EC, OCT)
+    :param type: Key type (RSA, EC, OKP, AKP, SYM or OCT)
     :param kid:
     :param kwargs: key specific keyword arguments
         RSA: size, exp
         EC: crv
+        AKP: alg (required)
         SYM: bytes
     """
     # common args are use, key_ops and alg
@@ -1327,6 +1329,8 @@ def key_gen(type, **kwargs):
             logging.error("Unknown curve: %s", crv)
             raise ValueError(f"Unknown curve: {crv}")
         _key = new_okp_key(crv=crv, **kargs)
+    elif type.upper() == "AKP":
+        _key = new_akp_key(**kargs)
     elif type.lower() in ["sym", "oct"]:
         keysize = kwargs.get("bytes", 24)
         randomkey = os.urandom(keysize)
