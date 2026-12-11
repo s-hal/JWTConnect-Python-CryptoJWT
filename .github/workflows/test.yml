@@ -40,6 +40,8 @@ jobs:
           version: latest
           enable-cache: true
       - name: Run pytest
+        env:
+          CRYPTOJWT_REQUIRE_MLDSA: ${{ matrix.python-version == '3.14' && '1' || '0' }}
         run: |
           uv run pytest -vvv -ra --cov=cryptojwt --cov-report=xml
       - name: Upload coverage to Codecov

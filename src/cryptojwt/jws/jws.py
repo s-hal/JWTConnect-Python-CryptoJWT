@@ -14,6 +14,7 @@ from .dsa import ECDSASigner
 from .eddsa import EDDSASigner
 from .exception import FormatError, NoSuitableSigningKeys, SignerAlgError
 from .hmac import HMACSigner
+from .mldsa import MLDSA_KEY_TYPES, MLDSASigner
 from .pss import PSSSigner
 from .rsa import RSASigner
 from .utils import alg2keytype
@@ -39,6 +40,9 @@ SIGNER_ALGS = {
     "EdDSA": EDDSASigner(),
     "Ed25519": EDDSASigner("Ed25519"),
     "Ed448": EDDSASigner("Ed448"),
+    "ML-DSA-44": MLDSASigner("ML-DSA-44"),
+    "ML-DSA-65": MLDSASigner("ML-DSA-65"),
+    "ML-DSA-87": MLDSASigner("ML-DSA-87"),
     "none": None,
 }
 
@@ -64,15 +68,27 @@ class JWS(JWx):
             self["alg"] = "RS256"
         self._protected_headers = {}
 
+    def _signature_keys(self, keys, alg, use, headers):
+        candidates = self.pick_keys(keys or self._get_keys(), use=use, alg=alg)
+        if alg not in MLDSA_KEY_TYPES:
+            return candidates
+
+        # AKP binds a key to one specific algorithm. Honor the operation and
+        # the serialized kid even when the caller supplied a key list.
+        operation = "sign" if use == "sig" else "verify"
+        return [
+            key
+            for key in candidates
+            if key.alg == alg
+            and key.use in ("", "sig")
+            and (not key.key_ops or operation in key.key_ops)
+            and ("kid" not in headers or key.kid == headers["kid"])
+        ]
+
     def alg_keys(self, keys, use, protected=None):
         _alg = self._pick_alg(keys)
-
-        if keys:
-            keys = self.pick_keys(keys, use=use, alg=_alg)
-        else:
-            keys = self.pick_keys(self._get_keys(), use=use, alg=_alg)
-
         xargs = protected or {}
+        keys = self._signature_keys(keys, _alg, use, xargs)
         xargs["alg"] = _alg
 
         if keys:
@@ -104,6 +120,8 @@ class JWS(JWx):
         _headers = self._header
         _headers.update(kwargs)
 
+        if "kid" in kwargs and self.alg in MLDSA_KEY_TYPES:
+            protected = {"kid": kwargs["kid"], **(protected or {})}
         key, xargs, _alg = self.alg_keys(keys, "sig", protected)
 
         for param in ["typ"]:
@@ -196,7 +214,7 @@ class JWS(JWx):
 
         self["alg"] = _alg
 
-        _keys = self.pick_keys(keys) if keys else self.pick_keys(self._get_keys())
+        _keys = self._signature_keys(keys, _alg, "", jwt.headers)
 
         if not _keys:
             if "kid" in self:
@@ -241,6 +259,8 @@ class JWS(JWx):
             protected_headers = protected or {}
             # always protect the signing alg header
             protected_headers.setdefault("alg", self.alg)
+            if "kid" in self and protected_headers["alg"] in MLDSA_KEY_TYPES:
+                protected_headers.setdefault("kid", self["kid"])
             _jws = JWS(self.msg, **protected_headers)
             encoded_header, payload, signature = _jws.sign_compact(
                 protected=protected, keys=keys

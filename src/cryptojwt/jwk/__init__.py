@@ -4,6 +4,7 @@ import json
 import ssl
 
 from ..exception import UnsupportedAlgorithm
+from ..jws.mldsa import MLDSA_KEY_TYPES
 from ..utils import as_bytes, as_unicode, b64e, base64url_to_long
 from .utils import DIGEST_HASH
 
@@ -48,7 +49,10 @@ class JWK:
             if not isinstance(alg, str):
                 alg = as_unicode(alg)
 
-            if use == "enc":
+            if isinstance(alg, str) and alg in MLDSA_KEY_TYPES:
+                if self.kty != "AKP" or as_unicode(use) not in ("", "sig"):
+                    raise UnsupportedAlgorithm(f"{alg} requires an AKP signing key")
+            elif use == "enc":
                 if alg not in [
                     "RSA1_5",
                     "RSA-OAEP",

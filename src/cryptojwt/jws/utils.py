@@ -6,6 +6,7 @@ from cryptography.hazmat.primitives.asymmetric import padding
 from ..exception import UnsupportedAlgorithm
 from ..jwk.hmac import sha256_digest, sha384_digest, sha512_digest
 from ..utils import as_unicode, b64e
+from .mldsa import MLDSA_KEY_TYPES
 
 
 def left_hash(msg, func="HS256"):
@@ -50,6 +51,8 @@ def alg2keytype(alg):
         return "EC"
     elif alg == "EdDSA":
         return "OKP"
+    elif alg in MLDSA_KEY_TYPES:
+        return "AKP"
     else:
         return None
 
