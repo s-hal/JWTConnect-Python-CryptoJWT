@@ -116,7 +116,33 @@ and ::
     >>> type(ec_key.public_key())
     <class 'cryptography.hazmat.backends.openssl.ec._EllipticCurvePublicKey'>
 
+:py:meth:`cryptojwt.jwk.akp.AKPKey.load` accepts an ML-DSA private key
+in a seed-only, PEM-encoded PKCS#8 file. OpenSSL writes both the seed and
+the expanded key by default (``seed-priv``). Loading that form or the
+expanded key alone (``priv-only``) raises ``ValueError``. Select the
+``seed-only`` output format when generating the key with OpenSSL_.
 
+.. code-block:: bash
+
+    openssl genpkey -algorithm ML-DSA-65 \
+      -provparam ml-dsa.output_formats=seed-only -out key.pem
+
+Load the file to infer its parameter set. To generate an ML-DSA-44 or
+ML-DSA-87 key, substitute that algorithm name in the command above.
+
+    >>> from cryptojwt.jwk.akp import AKPKey
+    >>> key = AKPKey().load("key.pem")
+    >>> key.alg
+    'ML-DSA-65'
+
+For an encrypted file, add ``-aes-256-cbc`` to the same command. OpenSSL
+prompts for a password. Pass that password as bytes when loading the file.
+
+    >>> from getpass import getpass
+    >>> key = AKPKey().load("key.pem", passphrase=getpass().encode("utf-8"))
+
+`RFC 9881 §8.1`_ recommends storing the seed. For ML-DSA, `RFC 9964 §4`_
+requires the private AKP JWK to carry the 32-byte seed in its ``priv`` member.
 
 To import a JWK encoded key from a file, you do ::
 
@@ -427,3 +453,6 @@ When dealing with signed and/or encrypted JSON Web Tokens
 .. _JWK: https://tools.ietf.org/html/rfc7517
 .. _JWKS: https://tools.ietf.org/html/rfc7517#section-5
 .. _JWS: https://tools.ietf.org/html/rfc7515
+.. _OpenSSL: https://docs.openssl.org/3.5/man7/EVP_PKEY-ML-DSA/
+.. _RFC 9881 §8.1: https://www.rfc-editor.org/rfc/rfc9881.html#section-8.1
+.. _RFC 9964 §4: https://www.rfc-editor.org/rfc/rfc9964.html#section-4

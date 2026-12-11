@@ -182,7 +182,7 @@ class AKPKey(AsymmetricKey):
             self.alg == other.alg
             and self.kid == other.kid
             and self.use == other.use
-            and self.key_ops == other.key_ops
+            and set(self.key_ops) == set(other.key_ops)
             and self.has_private_key() == other.has_private_key()
             and self.pub_key.public_bytes_raw() == other.pub_key.public_bytes_raw()
         )
@@ -190,12 +190,23 @@ class AKPKey(AsymmetricKey):
     __hash__ = AsymmetricKey.__hash__
 
 
-def new_akp_key(alg="", kid="", **kwargs):
+def new_akp_key(alg="", kid="", **metadata):
     """Generate an ML-DSA key pair, using its thumbprint as the default kid."""
     if not alg:
         raise MissingValue("AKP generation requires alg")
+    if metadata.pop("kty", "AKP") != "AKP":
+        raise WrongKeyType("Expected kty=AKP")
+    if (
+        "pub" in metadata
+        or "priv" in metadata
+        or metadata.get("pub_key") is not None
+        or metadata.get("priv_key") is not None
+    ):
+        raise ValueError("Supply only key metadata when generating an AKP")
+
+    key = AKPKey(key=None, alg=alg, kid=kid, **metadata)
     private_type, _ = get_mldsa_key_types(alg)
-    key = AKPKey(private_type.generate(), alg=alg, kid=kid, **kwargs)
+    key.load_key(private_type.generate())
     if not kid:
         key.add_kid()
     return key

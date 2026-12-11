@@ -25,11 +25,12 @@ from cryptojwt.jwk.akp import (
     import_akp_key_from_cert_file,
     import_private_akp_key_from_file,
     import_public_akp_key_from_file,
+    new_akp_key,
 )
 from cryptojwt.jwk.asym import AsymmetricKey
 from cryptojwt.jwk.jwk import key_from_jwk_dict
 from cryptojwt.jws.exception import NoSuitableSigningKeys
-from cryptojwt.key_bundle import key_gen
+from cryptojwt.key_bundle import key_gen, unique_keys
 from cryptojwt.utils import b64d, b64e
 
 try:
@@ -42,6 +43,7 @@ ALGORITHMS = ("ML-DSA-44", "ML-DSA-65", "ML-DSA-87")
 PAYLOAD = "  First row\n    second row\t \n"
 KID = "provisioned-key"
 VECTORS = json.loads(Path(__file__).with_name("rfc9964-jws.json").read_text(encoding="utf-8"))
+OPENSSL_KEYS = Path(__file__).with_name("test_keys") / "mldsa"
 
 
 def backend_unavailable(alg, reason):
@@ -288,6 +290,30 @@ def test_generated_akp_thumbprint_kid_and_key_ops():
         key_gen("AKP", alg=alg, use="sig", key_ops=["sign"])
 
 
+def test_new_akp_key_accepts_kty_and_rejects_supplied_key_material(monkeypatch):
+    alg = "ML-DSA-44"
+    existing = generate_key(alg)
+    generate = Mock(return_value=existing)
+    monkeypatch.setattr(key_class(alg, "Private"), "generate", generate)
+    for fields in (
+        {"pub": None},
+        {"priv": None},
+        {"pub_key": existing.public_key()},
+        {"priv_key": existing},
+    ):
+        with pytest.raises(ValueError):
+            new_akp_key(alg=alg, **fields)
+    with pytest.raises(TypeError):
+        new_akp_key(alg=alg, key=existing)
+    with pytest.raises(WrongKeyType):
+        new_akp_key(alg=alg, kty="EC")
+    generate.assert_not_called()
+
+    key = new_akp_key(alg=alg, kty="AKP", pub_key=None, priv_key=None)
+    assert key.private_key() is existing
+    generate.assert_called_once_with()
+
+
 def test_akp_equality_includes_public_key():
     alg = "ML-DSA-44"
     first = generate_akp(alg, kid=KID).serialize()
@@ -295,6 +321,19 @@ def test_akp_equality_includes_public_key():
     public = key_from_jwk_dict(first)
     assert public == key_from_jwk_dict(first)
     assert public != key_from_jwk_dict(second)
+
+
+def test_akp_equality_compares_key_ops_as_a_set():
+    native = generate_key("ML-DSA-44")
+    first = AKPKey(native, key_ops=["sign", "verify"])
+    reordered = AKPKey(native, key_ops=["verify", "sign"])
+    restricted = AKPKey(native, key_ops=["sign"])
+
+    assert first == reordered
+    assert unique_keys([first, reordered]) == [first]
+    assert first != restricted
+    assert first.serialize()["key_ops"] == ["sign", "verify"]
+    assert reordered.serialize()["key_ops"] == ["verify", "sign"]
 
 
 @pytest.mark.parametrize("alg", ALGORITHMS)
@@ -316,7 +355,8 @@ def test_akp_load_native_and_replace_private_key(alg):
     assert loaded.priv == ""
     assert loaded.private_key() is None
     assert loaded.serialize(private=True) == public_jwk
-    with pytest.raises(TypeError, match="PrivateKey"):
+    assert loaded.appropriate_for("sign") is None
+    with pytest.raises((TypeError, NoSuitableSigningKeys)):
         JWS(PAYLOAD, alg=alg).sign_compact([loaded])
 
 
@@ -378,7 +418,9 @@ def test_import_private_akp(alg):
         assert jwk == original
         assert not projected.has_private_key()
         assert projected.to_dict() == key.serialize()
-        with pytest.raises(TypeError, match="PrivateKey"):
+        assert "priv" not in projected.serialize(private=True)
+        assert projected.appropriate_for("sign") is None
+        with pytest.raises((TypeError, NoSuitableSigningKeys)):
             JWS(PAYLOAD, alg=alg).sign_compact([projected])
     public_only = key_from_jwk_dict({**jwk, "priv": "ignored"}, private=False)
     assert public_only.to_dict() == key.serialize()
@@ -468,10 +510,15 @@ def test_akp_backend_operation_unavailable(monkeypatch):
     public = key_class(alg, "Public")
     unavailable = UnsupportedBackend("ML-DSA unavailable")
     jwk = VECTORS[alg]["jwk"]
-    monkeypatch.setattr(private, "generate", Mock(side_effect=unavailable))
+    generate = Mock(side_effect=unavailable)
+    monkeypatch.setattr(private, "generate", generate)
+    with pytest.raises(UnsupportedAlgorithm):
+        key_gen("AKP", alg=alg, use="enc")
+    generate.assert_not_called()
     with pytest.raises(UnsupportedBackend) as error:
-        key_gen("AKP", alg=alg)
+        key_gen("AKP", alg=alg, use="sig")
     assert error.value is unavailable
+    generate.assert_called_once_with()
     monkeypatch.setattr(private, "from_seed_bytes", Mock(side_effect=unavailable))
     with pytest.raises(UnsupportedBackend) as error:
         key_from_jwk_dict({**jwk, "priv": b64e(bytes(32)).decode()})
@@ -578,3 +625,37 @@ AAAAAAAA
             loader(path)
     with pytest.raises(UnsupportedAlgorithm):
         import_akp_key(pem)
+
+
+@pytest.mark.parametrize("alg", ALGORITHMS)
+@pytest.mark.parametrize("key_format", ["seed-only", "seed-priv", "priv-only"])
+@pytest.mark.parametrize("password", [None, b"test-password"], ids=["clear", "encrypted"])
+def test_load_openssl_pkcs8(alg, key_format, password):
+    # OpenSSL 3.5.5 exported each disposable key in all three formats and as public SPKI.
+    key_class(alg, "Private")
+    directory = OPENSSL_KEYS / alg
+    suffix = "-encrypted" if password else ""
+    path = directory / f"{key_format}{suffix}.pem"
+    if key_format != "seed-only":
+        with pytest.raises(ValueError):
+            AKPKey().load(path, password)
+        return
+
+    key = AKPKey().load(path, password)
+    assert key.alg == alg
+    jwk = key.serialize(private=True)
+    assert len(b64d(jwk["priv"].encode("ascii"))) == 32
+    restored = key_from_jwk_dict(jwk)
+    token = JWS(PAYLOAD, alg=alg).sign_compact([restored])
+    public = AKPKey(pub_key=import_public_akp_key_from_file(directory / "public.pem"))
+    assert JWS(alg=alg).verify_compact(token, [public]) == PAYLOAD
+
+
+def test_load_encrypted_openssl_key_requires_correct_password():
+    alg = "ML-DSA-44"
+    key_class(alg, "Private")
+    path = OPENSSL_KEYS / alg / "seed-only-encrypted.pem"
+    with pytest.raises(TypeError):
+        AKPKey().load(path)
+    with pytest.raises(ValueError):
+        AKPKey().load(path, b"wrong-password")
