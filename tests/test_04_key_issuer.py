@@ -477,8 +477,6 @@ def test_keyissuer_eq():
     assert kj1 == kj2
 
 
-PUBLIC_FILE = f"{BASEDIR}/public_jwks.json"
-PRIVATE_FILE = f"{BASEDIR}/private_jwks.json"
 KEYSPEC = [
     {"type": "RSA", "use": ["sig"]},
     {"type": "EC", "crv": "P-256", "use": ["sig"]},
@@ -512,51 +510,46 @@ def test_init_key_issuer():
     assert len(_keyissuer) == 2
 
 
-def test_init_key_issuer_dump_public():
-    for _file in [PRIVATE_FILE, PUBLIC_FILE]:
-        if os.path.isfile(_file):
-            os.unlink(_file)
+def test_init_key_issuer_dump_public(tmp_path):
+    public_path = tmp_path / "public_jwks.json"
 
     # JWKS with public keys written to file
-    _keyissuer = init_key_issuer(public_path=PUBLIC_FILE, key_defs=KEYSPEC)
+    _keyissuer = init_key_issuer(public_path=public_path, key_defs=KEYSPEC)
     assert len(_keyissuer) == 2
 
     # JWKS will be read from disc, not created new
-    _keyissuer2 = init_key_issuer(public_path=PUBLIC_FILE, key_defs=KEYSPEC)
+    _keyissuer2 = init_key_issuer(public_path=public_path, key_defs=KEYSPEC)
     assert len(_keyissuer2) == 2
 
     # verify that the 2 Key issuers contains the same keys
 
 
-def test_init_key_issuer_dump_private():
-    for _file in [PRIVATE_FILE, PUBLIC_FILE]:
-        if os.path.isfile(_file):
-            os.unlink(_file)
+def test_init_key_issuer_dump_private(tmp_path):
+    private_path = tmp_path / "private_jwks.json"
 
     # New set of keys, JWKSs with keys and public written to file
-    _keyissuer = init_key_issuer(private_path=PRIVATE_FILE, key_defs=KEYSPEC, read_only=False)
+    _keyissuer = init_key_issuer(private_path=private_path, key_defs=KEYSPEC, read_only=False)
 
     # JWKS will be read from disc, not created new
-    _keyissuer2 = init_key_issuer(private_path=PRIVATE_FILE, key_defs=KEYSPEC, read_only=False)
+    _keyissuer2 = init_key_issuer(private_path=private_path, key_defs=KEYSPEC, read_only=False)
     assert _keyissuer == _keyissuer2
 
 
-def test_init_key_issuer_update():
-    for _file in [PRIVATE_FILE, PUBLIC_FILE]:
-        if os.path.isfile(_file):
-            os.unlink(_file)
+def test_init_key_issuer_update(tmp_path):
+    private_path = tmp_path / "private_jwks.json"
+    public_path = tmp_path / "public_jwks.json"
 
     # New set of keys, JWKSs with keys and public written to file
     _keyissuer_1 = init_key_issuer(
-        private_path=PRIVATE_FILE,
+        private_path=private_path,
         key_defs=KEYSPEC,
-        public_path=PUBLIC_FILE,
+        public_path=public_path,
         read_only=False,
     )
     assert len(_keyissuer_1) == 2
 
     _keyissuer_2 = init_key_issuer(
-        private_path=PRIVATE_FILE, key_defs=KEYSPEC_2, public_path=PUBLIC_FILE
+        private_path=private_path, key_defs=KEYSPEC_2, public_path=public_path
     )
 
     # Both should contain the same RSA key
@@ -575,20 +568,20 @@ def test_init_key_issuer_update():
     assert len(ec2) == 2
 
     # The file on disc should not have changed
-    _keyissuer_3 = init_key_issuer(private_path=PRIVATE_FILE)
+    _keyissuer_3 = init_key_issuer(private_path=private_path)
 
     assert len(_keyissuer_3.get("sig", "RSA")) == 1
     assert len(_keyissuer_3.get("sig", "EC")) == 1
 
     _keyissuer_4 = init_key_issuer(
-        private_path=PRIVATE_FILE,
+        private_path=private_path,
         key_defs=KEYSPEC_2,
-        public_path=PUBLIC_FILE,
+        public_path=public_path,
         read_only=False,
     )
 
     # Now it should
-    _keyissuer_5 = init_key_issuer(private_path=PRIVATE_FILE)
+    _keyissuer_5 = init_key_issuer(private_path=private_path)
 
     assert len(_keyissuer_5.get("sig", "RSA")) == 1
     assert len(_keyissuer_5.get("sig", "EC")) == 2

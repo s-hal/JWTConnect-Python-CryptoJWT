@@ -102,8 +102,6 @@ class TestVerifyJWTKeys:
         assert len(keys) == 1
 
 
-PUBLIC_FILE = f"{BASEDIR}/public_jwks.json"
-PRIVATE_FILE = f"{BASEDIR}/private_jwks.json"
 KEYSPEC = [
     {"type": "RSA", "use": ["sig"]},
     {"type": "EC", "crv": "P-256", "use": ["sig"]},
@@ -115,38 +113,35 @@ KEYSPEC_2 = [
 ]
 
 
-def test_init_key_jar_dump_private():
-    for _file in [PRIVATE_FILE, PUBLIC_FILE]:
-        if os.path.isfile(_file):
-            os.unlink(_file)
+def test_init_key_jar_dump_private(tmp_path):
+    private_path = tmp_path / "private_jwks.json"
 
     # New set of keys, JWKSs with keys and public written to file
     _keyjar = init_key_jar(
-        private_path=PRIVATE_FILE, key_defs=KEYSPEC, issuer_id="https://example.com"
+        private_path=private_path, key_defs=KEYSPEC, issuer_id="https://example.com"
     )
     assert list(_keyjar.owners()) == ["https://example.com"]
 
     # JWKS will be read from disc, not created new
-    _keyjar2 = init_key_jar(private_path=PRIVATE_FILE, key_defs=KEYSPEC)
+    _keyjar2 = init_key_jar(private_path=private_path, key_defs=KEYSPEC)
     assert list(_keyjar2.owners()) == [""]
 
 
-def test_init_key_jar_update():
-    for _file in [PRIVATE_FILE, PUBLIC_FILE]:
-        if os.path.isfile(_file):
-            os.unlink(_file)
+def test_init_key_jar_update(tmp_path):
+    private_path = tmp_path / "private_jwks.json"
+    public_path = tmp_path / "public_jwks.json"
 
     # New set of keys, JWKSs with keys and public written to file
     _keyjar_1 = init_key_jar(
-        private_path=PRIVATE_FILE,
+        private_path=private_path,
         key_defs=KEYSPEC,
         issuer_id="https://example.com",
-        public_path=PUBLIC_FILE,
+        public_path=public_path,
         read_only=False,
     )
     assert list(_keyjar_1.owners()) == ["https://example.com"]
 
-    _keyjar_2 = init_key_jar(private_path=PRIVATE_FILE, key_defs=KEYSPEC_2, public_path=PUBLIC_FILE)
+    _keyjar_2 = init_key_jar(private_path=private_path, key_defs=KEYSPEC_2, public_path=public_path)
 
     # Both should contain the same RSA key
     rsa1 = _keyjar_1.get_signing_key("RSA", "https://example.com")
@@ -164,20 +159,20 @@ def test_init_key_jar_update():
     assert len(ec2) == 2
 
     # The file on disc should not have changed
-    _keyjar_3 = init_key_jar(private_path=PRIVATE_FILE)
+    _keyjar_3 = init_key_jar(private_path=private_path)
 
     assert len(_keyjar_3.get_signing_key("RSA")) == 1
     assert len(_keyjar_3.get_signing_key("EC")) == 1
 
     _keyjar_4 = init_key_jar(
-        private_path=PRIVATE_FILE,
+        private_path=private_path,
         key_defs=KEYSPEC_2,
-        public_path=PUBLIC_FILE,
+        public_path=public_path,
         read_only=False,
     )
 
     # Now it should
-    _keyjar_5 = init_key_jar(private_path=PRIVATE_FILE)
+    _keyjar_5 = init_key_jar(private_path=private_path)
 
     assert len(_keyjar_5.get_signing_key("RSA")) == 1
     assert len(_keyjar_5.get_signing_key("EC")) == 2

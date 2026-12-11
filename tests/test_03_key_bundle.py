@@ -373,29 +373,30 @@ def test_outdated():
     assert len(kb) == 1
 
 
-def test_dump_jwks():
+def test_dump_jwks(tmp_path):
     a = {"kty": "oct", "key": "highestsupersecret", "use": "sig"}
     b = {"kty": "oct", "key": "highestsupersecret", "use": "enc"}
     kb2 = KeyBundle([a, b])
 
     kb1 = rsa_init({"use": ["enc", "sig"], "size": 1024, "name": "rsa", "path": "keys"})
+    filename = tmp_path / "jwks_combo"
 
     # Will not dump symmetric keys
-    dump_jwks([kb1, kb2], "jwks_combo")
+    dump_jwks([kb1, kb2], filename)
 
     # Now read it
 
-    nkb = KeyBundle(source="file://jwks_combo", fileformat="jwks")
+    nkb = KeyBundle(source=f"file://{filename}", fileformat="jwks")
 
     assert len(nkb) == 2
     # both RSA keys
     assert len(nkb.get("rsa")) == 2
 
     # Will dump symmetric keys
-    dump_jwks([kb1, kb2], "jwks_combo", symmetric_too=True)
+    dump_jwks([kb1, kb2], filename, symmetric_too=True)
 
     # Now read it
-    nkb = KeyBundle(source="file://jwks_combo", fileformat="jwks")
+    nkb = KeyBundle(source=f"file://{filename}", fileformat="jwks")
 
     assert len(nkb) == 4
     # two RSA keys
@@ -498,10 +499,10 @@ def test_httpc_params_2():
     assert not kb.update()
 
 
-def test_update_2():
+def test_update_2(tmp_path):
     rsa_key = new_rsa_key()
     _jwks = {"keys": [rsa_key.serialize()]}
-    fname = "tmp_jwks.json"
+    fname = tmp_path / "tmp_jwks.json"
     with open(fname, "w") as fp:
         fp.write(json.dumps(_jwks))
 
@@ -520,10 +521,10 @@ def test_update_2():
     assert len(kb) == 2
 
 
-def test_update_mark_inactive():
+def test_update_mark_inactive(tmp_path):
     rsa_key = new_rsa_key()
     _jwks = {"keys": [rsa_key.serialize()]}
-    fname = "tmp_jwks.json"
+    fname = tmp_path / "tmp_jwks.json"
     with open(fname, "w") as fp:
         fp.write(json.dumps(_jwks))
 
