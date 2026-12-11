@@ -879,18 +879,16 @@ def test_key_gen_okp():
     assert isinstance(_jwk, OKPKey)
 
 
-def test_init_key():
+def test_init_key(tmp_path):
     spec = {"type": "RSA", "kid": "one"}
 
-    filename = full_path("tmp_jwk.json")
-    if os.path.isfile(filename):
-        os.unlink(filename)
+    filename = tmp_path / "key.json"
 
     _key = init_key(filename, **spec)
     assert _key.kty == "RSA"
     assert _key.kid == "one"
 
-    assert os.path.isfile(filename)
+    assert filename.is_file()
 
     # Should not lead to any change
     _jwk2 = init_key(filename, **spec)

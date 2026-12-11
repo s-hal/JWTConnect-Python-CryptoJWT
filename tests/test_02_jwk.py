@@ -649,10 +649,10 @@ def test_mint_new_sym_key():
     assert key.key_len() == 24
 
 
-def test_dump_load():
+def test_dump_load(tmp_path):
     _ckey = import_rsa_key_from_cert_file(CERT)
     _key = jwk_wrap(_ckey, "sig", "kid1")
-    _filename = full_path("tmp_jwk.json")
+    _filename = tmp_path / "key.json"
 
     dump_jwk(_filename, _key)
     key = import_jwk(_filename)
