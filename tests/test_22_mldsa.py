@@ -361,6 +361,32 @@ def test_key_bundle_handles_akp_with_malformed_key_ops():
 
 
 @pytest.mark.parametrize("alg", ALGORITHMS)
+@pytest.mark.parametrize("akp_first", [True, False], ids=["akp-first", "ec-first"])
+def test_key_bundle_unsupported_akp_backend(alg, akp_first, monkeypatch):
+    akp_jwk = VECTORS[alg]["jwk"]
+    ec_key = key_gen("EC", crv="P-256", alg="ES256", use="sig", kid="ec-signing")
+    ec_jwk = ec_key.serialize()
+    ordered_keys = [akp_jwk, ec_jwk] if akp_first else [ec_jwk, akp_jwk]
+
+    def fresh_jwks():
+        return {"keys": [key.copy() for key in ordered_keys]}
+
+    unavailable = UnsupportedBackend(f"{alg} unavailable")
+    import_public = Mock(side_effect=unavailable)
+    monkeypatch.setattr(key_class(alg, "Public"), "from_public_bytes", import_public)
+
+    (public,) = KeyBundle(keys=fresh_jwks()).keys()
+    import_public.assert_called_once_with(b64d(akp_jwk["pub"].encode()))
+    assert public.serialize() == ec_jwk
+    token = JWS(PAYLOAD, alg="ES256", kid=ec_key.kid).sign_compact([ec_key])
+    assert JWS(alg="ES256").verify_compact(token, [public]) == PAYLOAD
+
+    with pytest.raises(UnsupportedAlgorithm) as error:
+        KeyBundle(keys=fresh_jwks(), ignore_invalid_keys=False)
+    assert error.value.__cause__ is unavailable
+
+
+@pytest.mark.parametrize("alg", ALGORITHMS)
 def test_akp_load_native_and_replace_private_key(alg):
     native = generate_key(alg)
     public_key = native.public_key()
@@ -409,17 +435,26 @@ def test_import_rfc9964_public_jwk(alg):
     key_class(alg, "Public")
     try:
         key = key_from_jwk_dict(vector["jwk"])
-    except UnsupportedBackend as exc:
-        backend_unavailable(alg, exc)
+    except UnsupportedAlgorithm as exc:
+        if not isinstance(exc.__cause__, UnsupportedBackend):
+            raise
+        backend_unavailable(alg, exc.__cause__)
     assert key.key_ops == []
     assert key.serialize() == vector["jwk"]
-    assert JWS(alg=alg).verify_compact(vector["jws"], [key]) == (
-        "It’s a dangerous business, Frodo, going out your door."
-    )
+    payload = "It’s a dangerous business, Frodo, going out your door."
+    assert JWS(alg=alg).verify_compact(vector["jws"], [key]) == payload
     expected = vector["jwk"]["kid"].encode("ascii")
     assert key.thumbprint("SHA-256") == expected
     renamed = key_from_jwk_dict({**vector["jwk"], "kid": "renamed"})
     assert renamed.thumbprint("SHA-256") == expected
+
+    ec = key_gen("EC", crv="P-256", alg="ES256", kid="ec-key")
+    bundle = KeyBundle(keys={"keys": [ec.serialize(), vector["jwk"].copy()]})
+    keys = bundle.keys()
+    assert {(k.kty, k.kid) for k in keys} == {("EC", ec.kid), ("AKP", key.kid)}
+    verified = JWS(alg=alg).verify_compact_verbose(vector["jws"], keys)
+    assert verified["key"] is bundle.get_key_with_kid(key.kid)
+    assert verified["msg"] == payload
 
 
 @pytest.mark.parametrize("alg", ALGORITHMS)
@@ -545,13 +580,13 @@ def test_akp_backend_operation_unavailable(monkeypatch):
     assert error.value is unavailable
     generate.assert_called_once_with()
     monkeypatch.setattr(private, "from_seed_bytes", Mock(side_effect=unavailable))
-    with pytest.raises(UnsupportedBackend) as error:
+    with pytest.raises(UnsupportedAlgorithm) as error:
         key_from_jwk_dict({**jwk, "priv": b64e(bytes(32)).decode()})
-    assert error.value is unavailable
+    assert error.value.__cause__ is unavailable
     monkeypatch.setattr(public, "from_public_bytes", Mock(side_effect=unavailable))
-    with pytest.raises(UnsupportedBackend) as error:
+    with pytest.raises(UnsupportedAlgorithm) as error:
         key_from_jwk_dict(jwk)
-    assert error.value is unavailable
+    assert error.value.__cause__ is unavailable
 
 
 @pytest.mark.parametrize("alg", ALGORITHMS)

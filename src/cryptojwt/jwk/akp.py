@@ -2,6 +2,8 @@
 
 from functools import cached_property
 
+from cryptography.exceptions import UnsupportedAlgorithm as UnsupportedBackend
+
 from ..exception import (
     BadSyntax,
     DeSerializationNotPossible,
@@ -123,12 +125,17 @@ class AKPKey(AsymmetricKey):
             seed = _decode_member(self.priv, "priv")
             if len(seed) != 32:
                 raise DeSerializationNotPossible("AKP priv must encode a 32-byte seed")
-            key = private_type.from_seed_bytes(seed)
+            try:
+                key = private_type.from_seed_bytes(seed)
+            except UnsupportedBackend as exc:
+                raise UnsupportedAlgorithm(str(exc)) from exc
             if key.public_key().public_bytes_raw() != pub:
                 raise DeSerializationNotPossible("AKP pub does not match the private seed")
         else:
             try:
                 key = public_type.from_public_bytes(pub)
+            except UnsupportedBackend as exc:
+                raise UnsupportedAlgorithm(str(exc)) from exc
             except ValueError as exc:
                 raise DeSerializationNotPossible(f"Invalid public key for {self.alg}") from exc
         return self.load_key(key)
