@@ -30,7 +30,16 @@ from cryptojwt.jwk.akp import (
 from cryptojwt.jwk.asym import AsymmetricKey
 from cryptojwt.jwk.jwk import key_from_jwk_dict
 from cryptojwt.jws.exception import NoSuitableSigningKeys
-from cryptojwt.key_bundle import KeyBundle, key_gen, unique_keys
+from cryptojwt.key_bundle import (
+    KeyBundle,
+    build_key_bundle,
+    key_diff,
+    key_gen,
+    key_rollover,
+    keybundle_from_local_file,
+    unique_keys,
+)
+from cryptojwt.key_jar import KeyJar, build_keyjar
 from cryptojwt.utils import b64d, b64e
 
 try:
@@ -719,3 +728,188 @@ def test_load_encrypted_openssl_key_requires_correct_password():
         AKPKey().load(path)
     with pytest.raises(ValueError):
         AKPKey().load(path, b"wrong-password")
+
+
+@pytest.mark.parametrize("alg", ALGORITHMS)
+@pytest.mark.parametrize("use", ["sig", ""], ids=["signing", "omitted-use"])
+@pytest.mark.parametrize("with_ec", [False, True], ids=["akp-only", "with-ec"])
+@pytest.mark.parametrize("builder", [build_key_bundle, build_keyjar])
+def test_configure_akp_signing_key(builder, with_ec, use, alg):
+    generate_key(alg)
+    akp_spec = {"type": "AKP", "alg": alg, "kid": KID}
+    if use:
+        akp_spec["use"] = [use]
+    spec = [akp_spec]
+    if with_ec:
+        spec.append({"type": "EC", "crv": "P-256", "use": ["sig"], "kid": "ec"})
+
+    configured = builder(spec)
+    assert configured is not None
+    keys = configured.get_issuer_keys("") if builder is build_keyjar else configured.keys()
+    expected_kids = [KID, "ec"] if with_ec else [KID]
+    assert sorted(key.kid for key in keys) == sorted(expected_kids)
+    (akp,) = [key for key in keys if key.kty == "AKP"]
+    assert (akp.alg, akp.use, akp.kid) == (alg, use, KID)
+    assert isinstance(akp.private_key(), key_class(alg, "Private"))
+    if with_ec:
+        (ec_key,) = [key for key in keys if key.kty == "EC"]
+        assert ec_key.crv == "P-256"
+
+
+@pytest.mark.parametrize(
+    "spec,error",
+    [
+        ({"use": ["sig"]}, MissingValue),
+        ({"alg": "ES256", "use": ["sig"]}, UnsupportedAlgorithm),
+        ({"alg": "ML-DSA-44", "use": ["enc"]}, UnsupportedAlgorithm),
+    ],
+)
+def test_configure_akp_rejects_invalid_generation(spec, error):
+    with pytest.raises(error):
+        build_key_bundle([{"type": "AKP", **spec}])
+
+
+@pytest.mark.parametrize("alg", ALGORITHMS)
+@pytest.mark.parametrize("explicit_alg", [False, True], ids=["infer-alg", "match-alg"])
+def test_configure_akp_from_pem(alg, explicit_alg):
+    generate_key(alg)
+    directory = OPENSSL_KEYS / alg
+    spec = {"type": "AKP", "key": directory / "seed-only.pem", "use": ["sig"], "kid": KID}
+    if explicit_alg:
+        spec["alg"] = alg
+    (key,) = build_key_bundle([spec]).keys()
+    public = AKPKey(pub_key=import_public_akp_key_from_file(directory / "public.pem"))
+    assert key.thumbprint("SHA-256") == public.thumbprint("SHA-256")
+    assert (key.alg, key.use, key.kid) == (alg, "sig", KID)
+    assert isinstance(key.private_key(), key_class(alg, "Private"))
+
+
+@pytest.mark.parametrize("alg", ALGORITHMS)
+def test_akp_keybundle_from_local_der(alg):
+    generate_key(alg)
+    directory = OPENSSL_KEYS / alg
+    bundle = keybundle_from_local_file(str(directory / "seed-only.pem"), "der", keytype="AKP")
+    (key,) = bundle.keys()
+    expected = AKPKey(pub_key=import_public_akp_key_from_file(directory / "public.pem"))
+    assert key.thumbprint("SHA-256") == expected.thumbprint("SHA-256")
+    assert (key.alg, key.use) == (alg, "")
+    assert key.kid
+    assert isinstance(key.private_key(), key_class(alg, "Private"))
+
+
+@pytest.mark.parametrize("alg", ALGORITHMS)
+def test_configure_akp_pem_harmonizes_signing_usage(alg):
+    generate_key(alg)
+    spec = {"type": "AKP", "key": OPENSSL_KEYS / alg / "seed-only.pem", "use": ["ver", "sig"]}
+    (key,) = build_key_bundle([spec]).keys()
+    assert key.use == "sig"
+
+
+@pytest.mark.parametrize("configure", [False, True], ids=["local-der", "configuration"])
+def test_akp_pem_rejects_encryption_usage(configure):
+    alg = "ML-DSA-44"
+    generate_key(alg)
+    path = OPENSSL_KEYS / alg / "seed-only.pem"
+    usage = ["sig", "enc"]
+    with pytest.raises(UnsupportedAlgorithm):
+        if configure:
+            build_key_bundle([{"type": "AKP", "key": path, "use": usage}])
+        else:
+            keybundle_from_local_file(str(path), "der", usage, keytype="AKP")
+
+
+@pytest.mark.parametrize("alg", ALGORITHMS)
+def test_configure_akp_rejects_conflicting_pem_algorithm(alg):
+    generate_key(alg)
+    other_alg = next(candidate for candidate in ALGORITHMS if candidate != alg)
+    spec = {"type": "AKP", "key": OPENSSL_KEYS / alg / "seed-only.pem", "alg": other_alg}
+    with pytest.raises(WrongKeyType):
+        build_key_bundle([spec])
+
+
+def test_configure_akp_missing_pem(tmp_path):
+    spec = {"type": "AKP", "key": tmp_path / "missing.pem", "alg": "ML-DSA-44"}
+    assert build_key_bundle([spec]) is None
+
+
+def test_configure_akp_propagates_pem_decode_error(tmp_path):
+    alg = "ML-DSA-44"
+    generate_key(alg)
+    path = tmp_path / "malformed.pem"
+    path.write_text("invalid PEM", encoding="ascii")
+    with pytest.raises(ValueError):
+        build_key_bundle([{"type": "AKP", "key": path, "alg": alg}])
+
+
+@pytest.mark.parametrize("alg", ALGORITHMS)
+def test_key_diff_akp_algorithm(alg):
+    old = AKPKey(key=generate_key(alg), use="sig", kid=KID)
+    replacement_alg = ALGORITHMS[(ALGORITHMS.index(alg) + 1) % len(ALGORITHMS)]
+    generate_key(replacement_alg)
+    bundle = KeyBundle()
+    bundle.append(old)
+    spec = {"type": "AKP", "alg": alg, "use": ["sig"], "kid": KID}
+    assert key_diff(bundle, [spec]) == {}
+
+    diff = key_diff(bundle, [{**spec, "alg": replacement_alg}])
+    assert diff["del"] == [old]
+    (new,) = diff["add"]
+    assert (new.kty, new.alg, new.use, new.kid) == ("AKP", replacement_alg, "sig", KID)
+
+
+@pytest.mark.parametrize("alg", ALGORITHMS)
+@pytest.mark.parametrize("mixed", [False, True], ids=["akp-only", "with-ec"])
+@pytest.mark.parametrize("with_use", [True, False], ids=["sig", "omitted-use"])
+def test_key_rollover_akp(alg, mixed, with_use):
+    generate_key(alg)
+    issuer = "issuer"
+    spec = {"type": "AKP", "alg": alg, "kid": KID}
+    if with_use:
+        spec["use"] = ["sig"]
+    key_conf = [spec]
+    if mixed:
+        key_conf.append({"type": "EC", "crv": "P-256", "use": ["sig"], "kid": "ec"})
+    signer = build_keyjar(key_conf, issuer_id=issuer)
+    bundle = signer[issuer][0]
+    (old,) = bundle.get("AKP")
+    assert old.use == ("sig" if with_use else "")
+    key_rollover(bundle)
+
+    assert old.inactive_since > 0
+    (new,) = bundle.get("AKP")
+    assert old in bundle.get("AKP", only_active=False)
+    assert new.alg == alg
+    assert new.use == old.use
+    assert new.thumbprint("SHA-256") != old.thumbprint("SHA-256")
+    if mixed:
+        (ec_key,) = signer.get_signing_key(issuer_id=issuer, alg="ES256")
+        assert ec_key.crv == "P-256"
+        assert ec_key.inactive_since == 0
+
+
+@pytest.mark.parametrize("alg", ALGORITHMS)
+def test_verify_rolled_over_akp_from_public_jwks(alg):
+    generate_key(alg)
+    issuer = "issuer"
+    key_conf = [{"type": "AKP", "alg": alg, "use": ["sig"], "kid": KID}]
+    signer = build_keyjar(key_conf, issuer_id=issuer)
+    (old,) = signer.get_signing_key(issuer_id=issuer, alg=alg)
+    key_rollover(signer[issuer][0])
+    (new,) = signer.get_signing_key(issuer_id=issuer, alg=alg)
+    assert new.kid and new.kid != old.kid
+    token = JWS(PAYLOAD, alg=alg, kid=new.kid).sign_compact([new])
+
+    jwks = signer.export_jwks(issuer_id=issuer)
+    (published,) = jwks["keys"]
+    assert published == new.serialize()
+    assert "priv" not in published
+    verifier = KeyJar()
+    verifier.import_jwks(jwks, issuer_id=issuer)
+    keys = verifier.get_verify_key(issuer_id=issuer, alg=alg, kid=new.kid)
+    (public,) = keys
+    assert not public.has_private_key()
+    assert public.thumbprint("SHA-256") == new.thumbprint("SHA-256")
+    assert JWS(alg=alg).verify_compact(token, keys) == PAYLOAD
+    other_alg = next(other for other in ALGORITHMS if other != alg)
+    assert verifier.get_verify_key(issuer_id=issuer, alg=other_alg, kid=new.kid) == []
+    assert verifier.get_verify_key(issuer_id=issuer, alg=alg, kid="unknown") == []

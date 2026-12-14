@@ -23,6 +23,7 @@ from .exception import (
     UnsupportedAlgorithm,
     UnsupportedECurve,
     UpdateFailed,
+    WrongKeyType,
 )
 from .jwk.akp import AKPKey, new_akp_key
 from .jwk.ec import ECKey, new_ec_key
@@ -178,6 +179,29 @@ def okp_init(spec):
     return _kb
 
 
+def akp_init(spec):
+    """
+    Initiate a key bundle with an ML-DSA signing key.
+
+    :param spec: Key specifics of the form::
+        {"type": "AKP", "alg": "ML-DSA-65", "use": ["sig"]}
+
+    :return: A KeyBundle instance
+    """
+    alg = spec.get("alg", "")
+
+    _kb = KeyBundle(keytype="AKP")
+    if "use" in spec:
+        for use in spec["use"]:
+            _key = new_akp_key(alg=alg, use=use)
+            _kb.append(_key)
+    else:
+        _key = new_akp_key(alg=alg)
+        _kb.append(_key)
+
+    return _kb
+
+
 def keys_writer(func):
     def wrapper(self, *args, **kwargs):
         with self._lock_writer:
@@ -236,7 +260,7 @@ class KeyBundle:
         :param source: Where the key set can be fetched from
         :param fileformat: For a local file either "jwks" or "der"
         :param keytype: Iff local file and 'der' format what kind of key it is.
-            presently 'rsa' and 'ec' are supported.
+            Supported types are RSA, EC and AKP.
         :param keyusage: What the key loaded from file should be used for.
             Only applicable for DER files
         :param ignore_invalid_keys: Ignore invalid keys
@@ -414,10 +438,10 @@ class KeyBundle:
 
     def _do_local_der(self, filename, keytype, keyusage=None, kid=""):
         """
-        Load a DER encoded file amd create a key from it.
+        Load a private key from a local PEM file.
 
         :param filename: Name of the file
-        :param keytype: Presently 'rsa' and 'ec' supported
+        :param keytype: RSA, EC or AKP
         :param keyusage: encryption ('enc') or signing ('sig') or both
         :return: True if load was successful or False if file hasn't been modified
         """
@@ -425,25 +449,32 @@ class KeyBundle:
             return False, None
 
         LOGGER.info("Reading local DER from %s", filename)
-        key_args = {}
         _kty = keytype.lower()
-        if _kty in ["rsa", "ec"]:
-            key_args["kty"] = _kty
+        if _kty == "akp":
+            uses = [""] if keyusage is None else harmonize_usage(keyusage)
+            if "enc" in uses:
+                raise UnsupportedAlgorithm("AKP requires a signing key")
+            key = AKPKey(kid=kid).load(filename)
+            new_keys = []
+            if uses:
+                key.use = uses[0]
+                if not kid:
+                    key.add_kid()
+                new_keys.append(key)
+        elif _kty in ["rsa", "ec"]:
             _key = import_private_key_from_pem_file(filename)
-            key_args["priv_key"] = _key
-            key_args["pub_key"] = _key.public_key()
+            key_args = {
+                "kty": _kty,
+                "priv_key": _key,
+                "pub_key": _key.public_key(),
+                "use": harmonize_usage(keyusage) if keyusage else ["enc", "sig"],
+            }
+            if kid:
+                key_args["kid"] = kid
+            new_keys = self.jwk_dicts_as_keys([key_args])
         else:
             raise NotImplementedError(f"No support for DER decoding of key type {_kty}")
 
-        if not keyusage:
-            key_args["use"] = ["enc", "sig"]
-        else:
-            key_args["use"] = harmonize_usage(keyusage)
-
-        if kid:
-            key_args["kid"] = kid
-
-        new_keys = self.jwk_dicts_as_keys([key_args])
         self.last_local = time.time()
         self.time_out = self.last_local + self.cache_time
         return True, new_keys
@@ -970,11 +1001,15 @@ def build_key_bundle(key_conf, kid_template=""):
     Keys in this specification are:
 
     type
-        The type of key. Presently only 'rsa', 'ec' and 'oct' supported.
+        The supported key types are RSA, EC, OKP, AKP and oct.
 
     key
         A name of a file where a key can be found. Works with PEM encoded
-        RSA and EC private keys.
+        RSA and EC private keys, and seed-only PKCS#8 PEM files for AKP.
+
+    alg
+        ML-DSA algorithm for AKP. Required for generation and inferred from
+        the private key file when omitted.
 
     use
         What the key should be used for
@@ -1022,6 +1057,21 @@ def build_key_bundle(key_conf, kid_template=""):
                     )
             else:
                 _bundle = ec_init(spec)
+        elif typ == "AKP":
+            filename = spec.get("key")
+            if filename:
+                if not os.path.isfile(filename):
+                    continue
+                _bundle = KeyBundle(
+                    source=f"file://{filename}",
+                    fileformat="der",
+                    keytype=typ,
+                    keyusage=spec.get("use"),
+                )
+                if "alg" in spec and any(key.alg != spec["alg"] for key in _bundle):
+                    raise WrongKeyType(f"AKP key in {filename} does not match {spec['alg']}")
+            else:
+                _bundle = akp_init(spec)
         elif typ == "OKP":
             if "key" in spec and spec["key"]:
                 if os.path.isfile(spec["key"]):
@@ -1191,6 +1241,9 @@ def key_diff(key_bundle, key_defs):
                 if key.crv != key_def["crv"]:
                     continue
 
+            if key.kty == "AKP" and "alg" in key_def and key.alg != key_def["alg"]:
+                continue
+
             try:
                 _kid = key_def["kid"]
             except KeyError:
@@ -1263,6 +1316,8 @@ def key_rollover(bundle):
         _spec = {"type": key.kty, "use": [key.use]}
         if key.kty in ["EC", "OKP"]:
             _spec["crv"] = key.crv
+        elif key.kty == "AKP":
+            _spec["alg"] = key.alg
 
         key_spec.append(_spec)
 
