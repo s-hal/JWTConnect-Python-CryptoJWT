@@ -883,30 +883,33 @@ def test_init_key_jar():
 
 def test_init_key_jar_dump_public(tmp_path):
     public_path = tmp_path / "public_jwks.json"
+    created = init_key_jar(public_path=public_path, key_defs=KEYSPEC, read_only=False)
+    assert public_path.is_file()
+    assert list(created.owners()) == [""]
 
-    # JWKS with public keys written to file
-    _keyjar = init_key_jar(public_path=public_path, key_defs=KEYSPEC)
-    assert list(_keyjar.owners()) == [""]
-
-    # JWKS will be read from disc, not created new
-    _keyjar2 = init_key_jar(public_path=public_path, key_defs=KEYSPEC)
-    assert list(_keyjar2.owners()) == [""]
-
-    # verify that the 2 Key jars contains the same keys
+    reloaded = init_key_jar(public_path=public_path)
+    assert list(reloaded.owners()) == [""]
+    for key_type in ("RSA", "EC"):
+        (original_key,) = created.get_verify_key(key_type, "")
+        (reloaded_key,) = reloaded.get_verify_key(key_type, "")
+        assert reloaded_key.thumbprint("SHA-256") == original_key.thumbprint("SHA-256")
 
 
 def test_init_key_jar_dump_private(tmp_path):
     private_path = tmp_path / "private_jwks.json"
-
-    # New set of keys, JWKSs with keys and public written to file
-    _keyjar = init_key_jar(
-        private_path=private_path, key_defs=KEYSPEC, issuer_id="https://example.com"
+    owner = "https://example.com"
+    created = init_key_jar(
+        private_path=private_path, key_defs=KEYSPEC, issuer_id=owner, read_only=False
     )
-    assert list(_keyjar.owners()) == ["https://example.com"]
+    assert private_path.is_file()
+    assert list(created.owners()) == [owner]
 
-    # JWKS will be read from disc, not created new
-    _keyjar2 = init_key_jar(private_path=private_path, key_defs=KEYSPEC)
-    assert list(_keyjar2.owners()) == [""]
+    reloaded = init_key_jar(private_path=private_path)
+    assert list(reloaded.owners()) == [""]
+    for key_type in ("RSA", "EC"):
+        (original_key,) = created.get_verify_key(key_type, owner)
+        (reloaded_key,) = reloaded.get_verify_key(key_type, "")
+        assert reloaded_key.thumbprint("SHA-256") == original_key.thumbprint("SHA-256")
 
 
 def test_init_key_jar_update(tmp_path):

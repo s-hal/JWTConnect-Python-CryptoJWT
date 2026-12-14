@@ -512,16 +512,15 @@ def test_init_key_issuer():
 
 def test_init_key_issuer_dump_public(tmp_path):
     public_path = tmp_path / "public_jwks.json"
+    created = init_key_issuer(public_path=public_path, key_defs=KEYSPEC, read_only=False)
+    assert public_path.is_file()
 
-    # JWKS with public keys written to file
-    _keyissuer = init_key_issuer(public_path=public_path, key_defs=KEYSPEC)
-    assert len(_keyissuer) == 2
-
-    # JWKS will be read from disc, not created new
-    _keyissuer2 = init_key_issuer(public_path=public_path, key_defs=KEYSPEC)
-    assert len(_keyissuer2) == 2
-
-    # verify that the 2 Key issuers contains the same keys
+    reloaded = init_key_issuer(public_path=public_path)
+    assert len(created) == len(reloaded) == 2
+    for key_type in ("RSA", "EC"):
+        (original_key,) = created.get("ver", key_type)
+        (reloaded_key,) = reloaded.get("ver", key_type)
+        assert reloaded_key.thumbprint("SHA-256") == original_key.thumbprint("SHA-256")
 
 
 def test_init_key_issuer_dump_private(tmp_path):

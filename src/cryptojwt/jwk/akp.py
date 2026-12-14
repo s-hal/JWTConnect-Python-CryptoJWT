@@ -68,6 +68,9 @@ class AKPKey(AsymmetricKey):
     ):
         if kty is not _ABSENT and kty != "AKP":
             raise WrongKeyType("Expected kty=AKP")
+        key_ops = metadata.get("key_ops", [])
+        if not isinstance(key_ops, list) or not all(isinstance(op, str) for op in key_ops):
+            raise DeSerializationNotPossible("AKP key_ops must be an array of strings")
         super().__init__(kty="AKP", alg=alg, **metadata)
         if self.use not in ("", "sig"):
             raise UnsupportedAlgorithm("AKP requires a signing key")

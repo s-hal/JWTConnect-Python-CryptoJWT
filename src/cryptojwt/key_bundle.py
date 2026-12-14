@@ -24,7 +24,7 @@ from .exception import (
     UnsupportedECurve,
     UpdateFailed,
 )
-from .jwk.akp import new_akp_key
+from .jwk.akp import AKPKey, new_akp_key
 from .jwk.ec import ECKey, new_ec_key
 from .jwk.hmac import SYMKey
 from .jwk.jwk import dump_jwk, import_jwk
@@ -47,7 +47,7 @@ JWKS_CONTENT_TYPES = set(["application/json", "application/jwk-set+json"])
 #     raise excep(_err, 'application/json')
 
 # Make sure the keys are all uppercase
-K2C = {"RSA": RSAKey, "EC": ECKey, "oct": SYMKey, "OKP": OKPKey}
+K2C = {"RSA": RSAKey, "EC": ECKey, "oct": SYMKey, "OKP": OKPKey, "AKP": AKPKey}
 
 MAP = {"dec": "enc", "enc": "enc", "ver": "sig", "sig": "sig"}
 

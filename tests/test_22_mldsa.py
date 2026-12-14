@@ -30,7 +30,7 @@ from cryptojwt.jwk.akp import (
 from cryptojwt.jwk.asym import AsymmetricKey
 from cryptojwt.jwk.jwk import key_from_jwk_dict
 from cryptojwt.jws.exception import NoSuitableSigningKeys
-from cryptojwt.key_bundle import key_gen, unique_keys
+from cryptojwt.key_bundle import KeyBundle, key_gen, unique_keys
 from cryptojwt.utils import b64d, b64e
 
 try:
@@ -336,6 +336,30 @@ def test_akp_equality_compares_key_ops_as_a_set():
     assert reordered.serialize()["key_ops"] == ["verify", "sign"]
 
 
+@pytest.mark.parametrize("key_ops", [[None], "sign", None])
+def test_import_akp_rejects_malformed_key_ops(key_ops):
+    jwk = {**VECTORS["ML-DSA-44"]["jwk"], "key_ops": key_ops}
+    with pytest.raises(DeSerializationNotPossible):
+        key_from_jwk_dict(jwk)
+
+
+def test_key_bundle_handles_akp_with_malformed_key_ops():
+    alg = "ML-DSA-44"
+    generate_key(alg)
+    vector = VECTORS[alg]
+    valid = {**vector["jwk"], "key_ops": ["verify", "extension-operation"]}
+    invalid = {**valid, "kid": "malformed", "key_ops": [None]}
+    jwks = {"keys": [invalid, valid]}
+
+    (public,) = KeyBundle(keys=jwks).keys()
+    assert public.serialize() == valid
+    assert JWS(alg=alg).verify_compact(vector["jws"], [public]) == (
+        "It’s a dangerous business, Frodo, going out your door."
+    )
+    with pytest.raises(DeSerializationNotPossible):
+        KeyBundle(keys=jwks, ignore_invalid_keys=False)
+
+
 @pytest.mark.parametrize("alg", ALGORITHMS)
 def test_akp_load_native_and_replace_private_key(alg):
     native = generate_key(alg)
@@ -387,6 +411,7 @@ def test_import_rfc9964_public_jwk(alg):
         key = key_from_jwk_dict(vector["jwk"])
     except UnsupportedBackend as exc:
         backend_unavailable(alg, exc)
+    assert key.key_ops == []
     assert key.serialize() == vector["jwk"]
     assert JWS(alg=alg).verify_compact(vector["jws"], [key]) == (
         "It’s a dangerous business, Frodo, going out your door."
@@ -632,7 +657,7 @@ AAAAAAAA
 @pytest.mark.parametrize("password", [None, b"test-password"], ids=["clear", "encrypted"])
 def test_load_openssl_pkcs8(alg, key_format, password):
     # OpenSSL 3.5.5 exported each disposable key in all three formats and as public SPKI.
-    key_class(alg, "Private")
+    generate_key(alg)
     directory = OPENSSL_KEYS / alg
     suffix = "-encrypted" if password else ""
     path = directory / f"{key_format}{suffix}.pem"
@@ -653,7 +678,7 @@ def test_load_openssl_pkcs8(alg, key_format, password):
 
 def test_load_encrypted_openssl_key_requires_correct_password():
     alg = "ML-DSA-44"
-    key_class(alg, "Private")
+    generate_key(alg)
     path = OPENSSL_KEYS / alg / "seed-only-encrypted.pem"
     with pytest.raises(TypeError):
         AKPKey().load(path)
